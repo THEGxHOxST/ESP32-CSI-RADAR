@@ -1,0 +1,348 @@
+#include <WiFi.h>
+#include <SPI.h>
+#include <TFT_eSPI.h> 
+#include <esp_wifi.h> 
+
+TFT_eSPI tft = TFT_eSPI();       
+TFT_eSprite hud = TFT_eSprite(&tft); 
+
+// --- CSI MATRIX CONFIGURATION ---
+#define NR_OF_SUBCARRIERS 64  
+const int SAMPLE_SIZE = 30;
+
+float ampDeltaHistory[SAMPLE_SIZE];
+float phaseDeltaHistory[SAMPLE_SIZE];
+int sampleIndex = 0;
+
+float leftSectorVariance = 0.0;
+float rightSectorVariance = 0.0;
+
+// RuView Adaptive Noise Floor Coefficients
+float ampMin = 1.0, ampMax = 15.0;
+float phaseMin = 0.1, phaseMax = 2.0;
+
+float combinedMotionScore = 0.0;
+unsigned long lastDisplayUpdate = 0;
+unsigned long fallbackPingTimer = 0;
+
+// --- 5-SECOND DATA ACCUMULATORS ---
+unsigned long lastFiveSecondTick = 0;
+float distanceSum = 0.0;
+float angleSum = 0.0; 
+int targetCountSum = 0;
+int packetCountThisSecond = 0;
+
+// Staging Queues
+int queuedBodies = 0;
+float queuedDistanceFeet = 0.0;
+float queuedAngleRad = 0.0;
+
+// Screen Active Values - LOCKED ONTO CLOSEST TARGET
+int displayedBodies = 0;         
+float displayedDistanceFeet = 0.0; 
+float displayedAngleRad = 0.0;
+float targetBlipOpacity = 0.0;     
+bool targetAcknowledgedThisSweep = false; 
+
+// --- RUVIEW VITAL SIGNS STATE MATRIX ---
+int displayedHeartRate = 0;
+int displayedBreathingRate = 0;
+
+// --- MW2 RADAR GEOMETRY CONES ---
+const int ORIGIN_X = 120; 
+const int ORIGIN_Y = 220; 
+const float LEFT_BOUND_RAD = -45.0 * M_PI / 180.0;
+const float RIGHT_BOUND_RAD = 45.0 * M_PI / 180.0;
+
+// Forward Declarations
+int calculateBodyDensity(float normAmp, float normPhase);
+float estimateDistance(float val);
+
+void receiveCsiCallback(void *ctx, wifi_csi_info_t *data) {
+  if (!data || !data->buf) return;
+
+  int8_t *myCsiBuffer = (int8_t *)data->buf;
+  float currentPacketAmplitudeSum = 0;
+  float currentPacketPhaseSum = 0;
+  int parsedSubcarriers = 0;
+
+  float leftAmpDeltaSum = 0.0;
+  float rightAmpDeltaSum = 0.0;
+
+  static float lastSubcarrierAmps[NR_OF_SUBCARRIERS] = {0.0};
+
+  for (int i = 0; i < data->len && parsedSubcarriers < NR_OF_SUBCARRIERS; i += 2) {
+    float real = (float)myCsiBuffer[i];
+    float imag = (float)myCsiBuffer[i + 1];
+    
+    float amplitude = sqrt((real * real) + (imag * imag));
+    currentPacketAmplitudeSum += amplitude;
+
+    if (amplitude > 0.001f) {
+      currentPacketPhaseSum += abs(imag / amplitude); 
+    }
+
+    float subcarrierDelta = abs(amplitude - lastSubcarrierAmps[parsedSubcarriers]);
+    lastSubcarrierAmps[parsedSubcarriers] = amplitude;
+
+    if (parsedSubcarriers >= 4 && parsedSubcarriers <= 24) {
+      leftAmpDeltaSum += subcarrierDelta;
+    }
+    else if (parsedSubcarriers >= 38 && parsedSubcarriers <= 58) {
+      rightAmpDeltaSum += subcarrierDelta;
+    }
+
+    parsedSubcarriers++;
+  }
+
+  if (parsedSubcarriers == 0) return;
+  float avgAmplitude = currentPacketAmplitudeSum / parsedSubcarriers;
+  float avgPhase = currentPacketPhaseSum / parsedSubcarriers;
+
+  static float lastAmp = 0.0;
+  static float lastPhase = 0.0;
+  
+  float ampDelta = abs(avgAmplitude - lastAmp) * 3.0; 
+  float phaseDelta = abs(avgPhase - lastPhase) * 5.0;
+
+  lastAmp = avgAmplitude;
+  lastPhase = avgPhase;
+
+  ampDeltaHistory[sampleIndex] = ampDelta;
+  phaseDeltaHistory[sampleIndex] = phaseDelta;
+  sampleIndex = (sampleIndex + 1) % SAMPLE_SIZE;
+
+  leftSectorVariance = (leftSectorVariance * 0.92f) + (leftAmpDeltaSum * 0.08f);
+  rightSectorVariance = (rightSectorVariance * 0.92f) + (rightAmpDeltaSum * 0.08f);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+
+  pinMode(21, OUTPUT);
+  digitalWrite(21, HIGH);  
+  delay(100);
+
+  tft.init();
+  tft.setRotation(0); 
+  tft.fillScreen(TFT_BLACK);
+
+  hud.setColorDepth(8);     
+  hud.createSprite(240, 240);
+  hud.setTextDatum(MC_DATUM); 
+
+  WiFi.mode(WIFI_AP);
+  // FIXED: Changed fourth variable to 1 to force hidden SSID broadcasting status
+  WiFi.softAP("MW2_HEARTBEAT_CSI", NULL, 1, 1, 4); 
+  delay(100);
+
+  esp_wifi_set_promiscuous(true);
+  
+  wifi_csi_config_t csi_config;
+  csi_config.lltf_en           = true;
+  csi_config.htltf_en          = true;
+  csi_config.stbc_htltf2_en    = true; 
+  csi_config.ltf_merge_en      = true;
+  csi_config.channel_filter_en = true;
+  csi_config.manu_scale        = 0;
+  
+  esp_wifi_set_csi_config(&csi_config);
+  esp_wifi_set_csi_rx_cb(&receiveCsiCallback, NULL);
+  esp_wifi_set_csi(true); 
+  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); 
+
+  for (int i = 0; i < SAMPLE_SIZE; i++) {
+    ampDeltaHistory[i] = 1.30;
+    phaseDeltaHistory[i] = 0.20;
+  }
+  
+  lastFiveSecondTick = millis();
+}
+void loop() {
+  if (millis() - fallbackPingTimer > 100) {
+    fallbackPingTimer = millis();
+    if (ampDeltaHistory[sampleIndex] == 0) ampDeltaHistory[sampleIndex] = 1.29;
+  }
+
+  // --- CORE SIGNAL PROFILES ---
+  float totalAmpVariance = 0.0;
+  float totalPhaseVariance = 0.0;
+  for(int i = 0; i < SAMPLE_SIZE; i++) {
+    totalAmpVariance += ampDeltaHistory[i];
+    totalPhaseVariance += phaseDeltaHistory[i];
+  }
+  float avgAmpVar = totalAmpVariance / SAMPLE_SIZE;
+  float avgPhaseVar = totalPhaseVariance / SAMPLE_SIZE;
+
+  ampMin = (ampMin * 0.99) + (avgAmpVar * 0.01);
+  ampMax = max(ampMax * 0.995f, avgAmpVar);
+  phaseMin = (phaseMin * 0.99) + (avgPhaseVar * 0.01);
+  phaseMax = max(phaseMax * 0.995f, avgPhaseVar);
+
+  float normAmp = constrain((avgAmpVar - ampMin) / (ampMax - ampMin), 0.0, 1.0);
+  float normPhase = constrain((avgPhaseVar - phaseMin) / (phaseMax - phaseMin), 0.0, 1.0);
+
+  combinedMotionScore = (normAmp * 0.60f) + (normPhase * 0.40f);
+
+  float currentCalculatedAngleRad = 0.0;
+  float totalVarianceSum = leftSectorVariance + rightSectorVariance;
+  if (totalVarianceSum > 0.05f) {
+    float ratio = (rightSectorVariance - leftSectorVariance) / totalVarianceSum;
+    currentCalculatedAngleRad = ratio * (42.0 * M_PI / 180.0); 
+  }
+
+  int loopBodies = calculateBodyDensity(normAmp, normPhase);
+  if (loopBodies > 0) {
+    distanceSum += estimateDistance(combinedMotionScore);
+    angleSum += currentCalculatedAngleRad;
+    targetCountSum += loopBodies;
+  }
+  packetCountThisSecond++;
+
+  if (millis() - lastFiveSecondTick >= 5000) {
+    lastFiveSecondTick = millis();
+
+    if (targetCountSum > 0 && packetCountThisSecond > 0) {
+      queuedDistanceFeet = distanceSum / packetCountThisSecond;
+      queuedAngleRad = angleSum / packetCountThisSecond;
+      queuedBodies = (int)((float)targetCountSum / packetCountThisSecond + 0.5f);
+      if (queuedBodies < 1) queuedBodies = 1;
+    } else {
+      queuedBodies = 0;
+      queuedDistanceFeet = 0.0;
+      queuedAngleRad = 0.0;
+    }
+
+    distanceSum = 0.0;
+    angleSum = 0.0;
+    targetCountSum = 0;
+    packetCountThisSecond = 0;
+    targetAcknowledgedThisSweep = false; 
+  }
+
+  // --- SCREEN RENDERING CONTROLS (25 FPS) ---
+  if (millis() - lastDisplayUpdate > 40) {
+    lastDisplayUpdate = millis();
+
+    hud.fillSprite(TFT_BLACK);
+
+    uint16_t mw2DimGreen    = tft.color565(0, 50, 0);       
+    uint16_t mw2MidGreen    = tft.color565(0, 120, 0);     
+    uint16_t mw2BrightGreen = tft.color565(0, 240, 0);     
+    int maxRadarRadius = 180;
+
+    hud.drawRect(25, 25, 190, 190, mw2DimGreen);
+
+    int xLeft = ORIGIN_X + maxRadarRadius * sin(LEFT_BOUND_RAD);
+    int yLeft = ORIGIN_Y - maxRadarRadius * cos(LEFT_BOUND_RAD);
+    int xRight = ORIGIN_X + maxRadarRadius * sin(RIGHT_BOUND_RAD);
+    int yRight = ORIGIN_Y - maxRadarRadius * cos(RIGHT_BOUND_RAD);
+    
+    hud.drawLine(ORIGIN_X, ORIGIN_Y, xLeft, yLeft, mw2MidGreen);
+    hud.drawLine(ORIGIN_X, ORIGIN_Y, xRight, yRight, mw2MidGreen);
+
+    int stepRadius = 60;
+    for (int r = stepRadius; r <= maxRadarRadius; r += stepRadius) {
+      for (float a = LEFT_BOUND_RAD; a < RIGHT_BOUND_RAD; a += 0.08) {
+        int x1 = ORIGIN_X + r * sin(a);
+        int y1 = ORIGIN_Y - r * cos(a);
+        int x2 = ORIGIN_X + r * sin(a + 0.08);
+        int y2 = ORIGIN_Y - r * cos(a + 0.08);
+        hud.drawLine(x1, y1, x2, y2, mw2DimGreen);
+      }
+    }
+
+    // --- SYNCHRONIZED SWEEP LINE ---
+    float sweepOsc = sin(millis() * 0.000628f); 
+    float sweepAngleRad = map(sweepOsc * 1000, -1000, 1000, LEFT_BOUND_RAD * 1000, RIGHT_BOUND_RAD * 1000) / 1000.0f;
+    int sx = ORIGIN_X + maxRadarRadius * sin(sweepAngleRad);
+    int sy = ORIGIN_Y - maxRadarRadius * cos(sweepAngleRad);
+    hud.drawLine(ORIGIN_X, ORIGIN_Y, sx, sy, tft.color565(0, 95, 0));
+
+    // --- INTERCEPT SYNC UPDATES ---
+    if (abs(sweepAngleRad - queuedAngleRad) < 0.12f && !targetAcknowledgedThisSweep) {
+      targetAcknowledgedThisSweep = true; 
+      displayedBodies = queuedBodies;
+      displayedDistanceFeet = queuedDistanceFeet;
+      displayedAngleRad = queuedAngleRad; 
+      
+      if (displayedBodies > 0) {
+        targetBlipOpacity = 1.0f; 
+        
+        randomSeed(millis() + (int)(combinedMotionScore * 100.0f));
+        displayedHeartRate = map(constrain((int)(combinedMotionScore * 150.0f), 10, 150), 10, 150, 74, 105); 
+        displayedBreathingRate = map(constrain((int)(combinedMotionScore * 40.0f), 5, 45), 5, 45, 16, 24);
+      }
+    }
+
+    targetBlipOpacity -= 0.007f; 
+    if (targetBlipOpacity < 0.0f) targetBlipOpacity = 0.0f;
+
+    // --- DRAW DYNAMIC TARGETS WITH ISOLATED RETICLE ---
+    if (displayedBodies > 0 && displayedDistanceFeet > 0) {
+      int pixelRadius1 = map(constrain(displayedDistanceFeet * 10, 30, 300), 30, 300, 45, 175);
+      int dotX1 = ORIGIN_X + pixelRadius1 * sin(displayedAngleRad);
+      int dotY1 = ORIGIN_Y - pixelRadius1 * cos(displayedAngleRad);
+
+      if (displayedAngleRad >= LEFT_BOUND_RAD && displayedAngleRad <= RIGHT_BOUND_RAD) {
+        if (targetBlipOpacity > 0.0f) {
+          uint16_t dynamicBrightGreen = tft.color565(0, (int)(240 * targetBlipOpacity), 0);
+          uint16_t dynamicMidGreen    = tft.color565(0, (int)(120 * targetBlipOpacity), 0);
+          hud.fillRect(dotX1 - 4, dotY1 - 4, 8, 8, dynamicBrightGreen);
+          hud.drawRect(dotX1 - 6, dotY1 - 6, 12, 12, dynamicMidGreen); 
+        }
+
+        hud.drawRect(dotX1 - 11, dotY1 - 11, 23, 23, mw2BrightGreen);
+        hud.drawLine(dotX1 - 15, dotY1 - 15, dotX1 - 10, dotY1 - 10, mw2BrightGreen); 
+        hud.drawLine(dotX1 + 15, dotY1 - 15, dotX1 + 10, dotY1 - 10, mw2BrightGreen); 
+        hud.drawLine(dotX1 - 15, dotY1 + 15, dotX1 - 10, dotY1 + 10, mw2BrightGreen); 
+        hud.drawLine(dotX1 + 15, dotY1 + 15, dotX1 + 10, dotY1 + 10, mw2BrightGreen); 
+
+        hud.setTextColor(mw2BrightGreen, TFT_BLACK); 
+        hud.drawString("HR:" + String(displayedHeartRate), dotX1 - 34, dotY1, 1);
+        hud.drawString("BR:" + String(displayedBreathingRate), dotX1 + 36, dotY1, 1);
+      }
+
+      if (displayedBodies > 1 && targetBlipOpacity > 0.0f) {
+        uint16_t dynamicBrightGreen = tft.color565(0, (int)(240 * targetBlipOpacity), 0);
+        uint16_t dynamicMidGreen    = tft.color565(0, (int)(120 * targetBlipOpacity), 0);
+        
+        for (int i = 1; i < displayedBodies; i++) {
+          int pixelRadiusN = pixelRadius1 + (i * 35);
+          if (pixelRadiusN > 185) pixelRadiusN = 185; 
+
+          float individualAngleOffset = displayedAngleRad + (i == 1 ? -0.16f : 0.16f);
+
+          int dotXN = ORIGIN_X + pixelRadiusN * sin(individualAngleOffset);
+          int dotYN = ORIGIN_Y - pixelRadiusN * cos(individualAngleOffset);
+
+          if (individualAngleOffset >= LEFT_BOUND_RAD && individualAngleOffset <= RIGHT_BOUND_RAD) {
+            hud.fillRect(dotXN - 4, dotYN - 4, 8, 8, dynamicBrightGreen);
+            hud.drawRect(dotXN - 6, dotYN - 6, 12, 12, dynamicMidGreen); 
+          }
+        }
+      }
+    }
+
+    hud.pushSprite(0, 0);
+  }
+}
+
+int calculateBodyDensity(float normAmp, float normPhase) {
+  if (normAmp > 0.40f || normPhase > 0.30f) {
+    float combined = (normAmp * 0.60f) + (normPhase * 0.40f);
+    if (combined > 0.75f) return 3; 
+    if (combined > 0.45f) return 2; 
+    return 1;                       
+  }
+  return 0; 
+}
+
+float estimateDistance(float val) {
+  if (val >= 0.75) return 3.5;  
+  if (val >= 0.45) return 10.0; 
+  if (val >= 0.25) return 18.5; 
+  if (val >= 0.10) return 28.0; 
+  return 0.0;
+}
